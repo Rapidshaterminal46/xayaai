@@ -1,0 +1,806 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+// Copyright (c) 2019 IoTeX Foundation
+// This source code is provided 'as is' and no warranties are given as to title or non-infringement, merchantability
+// or fitness for purpose and, to the extent permitted by law, all liability for your use of the code is disclaimed.
+// This source code is governed by Apache License 2.0 that can be found in the LICENSE file.
+
+package actpool
+
+import (
+	"context"
+	"encoding/hex"
+	"sort"
+	"sync"
+	"sync/atomic"
+
+	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
+	"go.uber.org/zap"
+
+	"github.com/iotexproject/go-pkgs/cache/ttl"
+	"github.com/iotexproject/go-pkgs/hash"
+	"github.com/iotexproject/iotex-address/address"
+	"github.com/iotexproject/iotex-proto/golang/iotextypes"
+
+	"github.com/iotexproject/iotex-core/v2/action"
+	"github.com/iotexproject/iotex-core/v2/action/protocol"
+	accountutil "github.com/iotexproject/iotex-core/v2/action/protocol/account/util"
+	"github.com/iotexproject/iotex-core/v2/blockchain/block"
+	"github.com/iotexproject/iotex-core/v2/blockchain/genesis"
+	"github.com/iotexproject/iotex-core/v2/pkg/lifecycle"
+	"github.com/iotexproject/iotex-core/v2/pkg/log"
+	"github.com/iotexproject/iotex-core/v2/pkg/prometheustimer"
+	"github.com/iotexproject/iotex-core/v2/pkg/tracer"
+)
+
+const (
+	// TODO: move to config
+	_numWorker = 16
+)
+
+var (
+	_actpoolMtc = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "iotex_actpool_rejection_metrics",
+		Help: "actpool metrics.",
+	}, []string{"type"})
+	// ErrGasTooHigh indicates that an action exceeds a gas limit
+	ErrGasTooHigh = errors.New("action gas is too high")
+)
+
+func init() {
+	prometheus.MustRegister(_actpoolMtc)
+}
+
+// ActPool is the interface of actpool
+type ActPool interface {
+	action.SealedEnvelopeValidator
+	lifecycle.StartStopper
+	// Reset resets actpool state
+	Reset()
+	// PendingActionMap returns an action map with all accepted actions
+	PendingActionMap() map[string][]*action.SealedEnvelope
+	// Add adds an action into the pool after passing validation
+	Add(ctx context.Context, act *action.SealedEnvelope) error
+	// GetPendingNonce returns pending nonce in pool given an account address
+	GetPendingNonce(addr string) (uint64, error)
+	// GetUnconfirmedActs returns unconfirmed actions in pool given an account address
+	GetUnconfirmedActs(addr string) []*action.SealedEnvelope
+	// GetActionByHash returns the pending action in pool given action's hash
+	GetActionByHash(hash hash.Hash256) (*action.SealedEnvelope, error)
+	// GetSize returns the act pool size
+	GetSize() uint64
+	// GetCapacity returns the act pool capacity
+	GetCapacity() uint64
+	// GetGasSize returns the act pool gas size
+	GetGasSize() uint64
+	// GetGasCapacity returns the act pool gas capacity
+	GetGasCapacity() uint64
+	// DeleteAction deletes an invalid action from pool
+	DeleteAction(address.Address)
+	// ReceiveBlock will be called when a new block is committed
+	ReceiveBlock(*block.Block) error
+	// BundlePool returns a BundlePool instance
+	BundlePool() *BundlePool
+
+	AddActionEnvelopeValidators(...action.SealedEnvelopeValidator)
+	AddSubscriber(sub Subscriber)
+}
+
+// Subscriber is the interface for actpool subscriber
+type Subscriber interface {
+	OnAdded(context.Context, *action.SealedEnvelope)
+	OnRemoved(*action.SealedEnvelope)
+}
+
+// SortedActions is a slice of actions that implements sort.Interface to sort by Value.
+type SortedActions []*action.SealedEnvelope
+
+func (p SortedActions) Swap(i, j int)      { p[i], p[j] = p[j], p[i] }
+func (p SortedActions) Len() int           { return len(p) }
+func (p SortedActions) Less(i, j int) bool { return p[i].Nonce() < p[j].Nonce() }
+
+// Option sets action pool construction parameter
+type Option func(pool *actPool) error
+
+// actPool implements ActPool interface
+type actPool struct {
+	cfg            Config
+	g              genesis.Genesis
+	sf             protocol.StateReader
+	bundlePool     *BundlePool
+	accountDesActs *destinationMap
+	allActions     *ttl.Cache
+	// gasMu serializes trackAction/untrackAction, so allActions, gasByHash
+	// and gasInPool change together. gasByHash keeps the intrinsic gas that
+	// was counted when an action entered the pool: removal subtracts that
+	// value instead of recomputing it from an envelope that may have changed.
+	gasMu         sync.Mutex
+	gasByHash     map[hash.Hash256]uint64
+	gasInPool     uint64 // written under gasMu, read atomically
+	isBlackListed func(addr string, height uint64) bool
+	// actionEnvelopeValidators are the validators that are used in both actpool.Add and actpool.Validate
+	// TODO: can combine with privateValidators after NOT use actpool to call generic_validator in block validate
+	actionEnvelopeValidators []action.SealedEnvelopeValidator
+	// privateValidators are the validators that are only used in actpool.Add
+	// they are not used in actpool.Validate
+	privateValidators []action.SealedEnvelopeValidator
+	// bundleValidators are the admission validators that also check the
+	// actions of a bundle on bundle pool ingress, ahead of actpool.Validate
+	bundleValidators []action.SealedEnvelopeValidator
+	timerFactory     *prometheustimer.TimerFactory
+	jobQueue         []chan workerJob
+	worker           []*queueWorker
+	subs             []Subscriber
+	store            *actionStore // store is the persistent cache for actpool
+	// blobValidator serializes final admission across workers and tracks blob usage
+	blobValidator *blobValidator
+}
+
+// NewActPool constructs a new actpool
+func NewActPool(g genesis.Genesis, sf protocol.StateReader, cfg Config, opts ...Option) (ActPool, error) {
+	if sf == nil {
+		return nil, errors.New("Try to attach a nil state reader")
+	}
+
+	if cfg.MaxNumBlobsPerPool == 0 {
+		cfg.MaxNumBlobsPerPool = DefaultConfig.MaxNumBlobsPerPool
+	}
+
+	actsMap, _ := ttl.NewCache()
+	ap := &actPool{
+		cfg:            cfg,
+		g:              g,
+		sf:             sf,
+		isBlackListed:  cfg.IsBlackListedFunc(g.ZanzibarBlockHeight),
+		accountDesActs: &destinationMap{acts: make(map[string]map[hash.Hash256]*action.SealedEnvelope)},
+		allActions:     actsMap,
+		gasByHash:      make(map[hash.Hash256]uint64),
+		jobQueue:       make([]chan workerJob, _numWorker),
+		worker:         make([]*queueWorker, _numWorker),
+	}
+	for _, opt := range opts {
+		if err := opt(ap); err != nil {
+			return nil, err
+		}
+	}
+	// init validators
+	ap.blobValidator = newBlobValidator(cfg.MaxNumBlobsPerAcct, cfg.MaxNumBlobsPerPool)
+	ap.privateValidators = append(ap.privateValidators, ap.blobValidator)
+	ap.AddSubscriber(ap.blobValidator)
+	if ap.bundlePool != nil {
+		ap.bundlePool.SetValidator(ap.validateBundleAction)
+	}
+
+	timerFactory, err := prometheustimer.New(
+		"iotex_action_pool_perf",
+		"Performance of action pool",
+		[]string{"type"},
+		[]string{"default"},
+	)
+	if err != nil {
+		return nil, err
+	}
+	ap.timerFactory = timerFactory
+	// TODO: move to Start
+	for i := 0; i < _numWorker; i++ {
+		ap.jobQueue[i] = make(chan workerJob, ap.cfg.WorkerBufferSize)
+		ap.worker[i] = newQueueWorker(ap, ap.jobQueue[i])
+		if err := ap.worker[i].Start(); err != nil {
+			return nil, err
+		}
+	}
+	return ap, nil
+}
+
+func (ap *actPool) Start(ctx context.Context) error {
+	if ap.store == nil {
+		return nil
+	}
+	ctx = ap.context(ctx)
+	// open action store and load all actions
+	blobs := make(SortedActions, 0)
+	err := ap.store.Open(func(selp *action.SealedEnvelope) error {
+		if selp.HasBlob() {
+			blobs = append(blobs, selp)
+			return nil
+		}
+		return ap.add(ctx, selp)
+	})
+	if err != nil {
+		return err
+	}
+	// The local rejectBlobTx policy drops cached blob txs at any height. After
+	// the blob sunset they are dropped below regardless of the policy.
+	if ap.cfg.RejectBlobTx {
+		for _, selp := range blobs {
+			h, err := selp.Hash()
+			if err != nil {
+				log.L().Warn("Failed to hash rejected blob action from store", zap.Error(err))
+				continue
+			}
+			if err := ap.store.Delete(h); err != nil {
+				log.L().Warn("Failed to delete rejected blob action from store", zap.Error(err), log.Hex("hash", h[:]))
+			}
+		}
+		return nil
+	}
+	// add blob txs to actpool in nonce order
+	sort.Sort(blobs)
+	for _, selp := range blobs {
+		if protocol.MustGetFeatureCtx(ctx).DisableBlobAndKZG && selp.HasBlob() {
+			// Open holds the store lock during callbacks; delete only after it returns.
+			h, err := selp.Hash()
+			if err != nil {
+				return err
+			}
+			if err := ap.store.Delete(h); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := ap.add(ctx, selp); err != nil {
+			log.L().Info("Failed to load action from store", zap.Error(err))
+			hash, err := selp.Hash()
+			if err != nil {
+				log.L().Warn("Failed to hash rejected action from store", zap.Error(err))
+				continue
+			}
+			if err := ap.store.Delete(hash); err != nil {
+				log.L().Warn("Failed to delete action from store", zap.Error(err), log.Hex("hash", hash[:]))
+			}
+		}
+	}
+	return nil
+}
+
+func (ap *actPool) Stop(ctx context.Context) error {
+	for i := 0; i < _numWorker; i++ {
+		if err := ap.worker[i].Stop(); err != nil {
+			return err
+		}
+	}
+	if ap.store != nil {
+		return ap.store.Close()
+	}
+	return nil
+}
+
+func (ap *actPool) AddActionEnvelopeValidators(fs ...action.SealedEnvelopeValidator) {
+	ap.actionEnvelopeValidators = append(ap.actionEnvelopeValidators, fs...)
+}
+
+// Reset resets actpool state
+// Step I: remove all the actions in actpool that have already been committed to block
+// Step II: update pending balance of each account if it still exists in pool
+// Step III: update queue's status in each account and remove invalid actions following queue's update
+// Specifically, first reset the pending nonce based on confirmed nonce in order to prevent omitting reevaluation of
+// unconfirmed but pending actions in pool after update of pending balance
+// Then starting from the current confirmed nonce, iteratively update pending nonce if nonces are consecutive and pending
+// balance is sufficient, and remove all the subsequent actions once the pending balance becomes insufficient
+func (ap *actPool) Reset() {
+	ap.reset()
+}
+
+func (ap *actPool) reset() {
+	var (
+		wg  sync.WaitGroup
+		ctx = ap.context(context.Background())
+	)
+	for i := range ap.worker {
+		wg.Add(1)
+		go func(worker *queueWorker) {
+			defer wg.Done()
+			worker.Reset(ctx)
+		}(ap.worker[i])
+	}
+	wg.Wait()
+}
+
+func (ap *actPool) BundlePool() *BundlePool {
+	return ap.bundlePool
+}
+
+func (ap *actPool) ReceiveBlock(blk *block.Block) error {
+	ap.reset()
+	if ap.bundlePool != nil {
+		return ap.bundlePool.ReceiveBlock(blk)
+	}
+	return nil
+}
+
+// PendingActionMap returns an action iterator with all accepted actions
+func (ap *actPool) PendingActionMap() map[string][]*action.SealedEnvelope {
+	var (
+		wg             sync.WaitGroup
+		actsFromWorker = make([][]*pendingActions, _numWorker)
+		ctx            = ap.context(context.Background())
+		totalAccounts  = uint64(0)
+	)
+	for i := range ap.worker {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			actsFromWorker[i] = ap.worker[i].PendingActions(ctx)
+			atomic.AddUint64(&totalAccounts, uint64(len(actsFromWorker[i])))
+		}(i)
+	}
+	wg.Wait()
+
+	ret := make(map[string][]*action.SealedEnvelope, totalAccounts)
+	for _, v := range actsFromWorker {
+		for _, w := range v {
+			ret[w.sender] = w.acts
+		}
+	}
+	return ret
+}
+
+func (ap *actPool) Add(ctx context.Context, act *action.SealedEnvelope) error {
+	return ap.add(ctx, act)
+}
+
+func (ap *actPool) add(ctx context.Context, act *action.SealedEnvelope) error {
+	ctx, span := tracer.NewSpan(ap.context(ctx), "actPool.Add")
+	defer span.End()
+	ctx = ap.context(ctx)
+
+	// system action is only added by proposer when creating a block
+	if action.IsSystemAction(act) {
+		return action.ErrInvalidAct
+	}
+
+	if err := checkSelpData(act); err != nil {
+		return err
+	}
+
+	if err := ap.checkSelpWithoutState(ctx, act); err != nil {
+		return err
+	}
+
+	if act.Gas() > ap.g.BlockGasLimitByHeight(ap.getBlockHeight(ctx)) {
+		return ErrGasTooHigh
+	}
+
+	intrinsicGas, err := act.IntrinsicGas()
+	if err != nil {
+		return err
+	}
+	if intrinsicGas > ap.cfg.MaxGasLimitPerPool {
+		_actpoolMtc.WithLabelValues("overMaxGasLimitPerPool").Inc()
+		return ErrGasTooHigh
+	}
+
+	return ap.enqueue(ctx, act)
+}
+
+func checkSelpData(act *action.SealedEnvelope) error {
+	_, err := act.IntrinsicGas()
+	if err != nil {
+		return err
+	}
+	_, err = act.Hash()
+	if err != nil {
+		return err
+	}
+	_, err = act.Cost()
+	if err != nil {
+		return err
+	}
+	if act.SrcPubkey() == nil {
+		return action.ErrAddress
+	}
+	return action.CheckTransferAddress(act.Action())
+}
+
+func (ap *actPool) checkSelpWithoutState(ctx context.Context, selp *action.SealedEnvelope) error {
+	span := tracer.SpanFromContext(ctx)
+	span.AddEvent("actPool.checkSelpWithoutState")
+	defer span.End()
+
+	if ap.cfg.RejectBlobTx && selp.HasBlob() {
+		_actpoolMtc.WithLabelValues("blobTxRejected").Inc()
+		return errors.Wrap(action.ErrInvalidAct, "blob transaction is rejected by actpool policy")
+	}
+
+	hash, _ := selp.Hash()
+	// Reject action if it already exists in pool
+	if _, exist := ap.allActions.Get(hash); exist {
+		_actpoolMtc.WithLabelValues("existedAction").Inc()
+		return action.ErrExistedInPool
+	}
+
+	// Reject action if the gas price is lower than the threshold
+	if selp.Encoding() != uint32(iotextypes.Encoding_ETHEREUM_UNPROTECTED) && selp.GasFeeCap().Cmp(ap.cfg.MinGasPrice()) < 0 {
+		_actpoolMtc.WithLabelValues("gasPriceLower").Inc()
+		actHash, _ := selp.Hash()
+		log.L().Debug("action rejected due to low gas price",
+			zap.String("actionHash", hex.EncodeToString(actHash[:])),
+			zap.String("GasFeeCap", selp.GasFeeCap().String()))
+		return action.ErrUnderpriced
+	}
+
+	if ap.isBlackListed(selp.SenderAddress().String(), ap.getBlockHeight(ctx)) {
+		_actpoolMtc.WithLabelValues("blacklisted").Inc()
+		return errors.Wrap(action.ErrAddress, "action source address is blacklisted")
+	}
+	// Iterate the two validator slices in place. Do NOT append them into one
+	// slice: privateValidators can have spare capacity, so append() would write
+	// the envelope validators into its shared backing array and data-race across
+	// concurrent admissions.
+	for _, ev := range ap.privateValidators {
+		span.AddEvent("ev.Validate")
+		if err := ev.Validate(ctx, selp); err != nil {
+			return err
+		}
+	}
+	for _, ev := range ap.actionEnvelopeValidators {
+		span.AddEvent("ev.Validate")
+		if err := ev.Validate(ctx, selp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// GetPendingNonce returns pending nonce in pool or confirmed nonce given an account address
+func (ap *actPool) GetPendingNonce(addrStr string) (uint64, error) {
+	addr, err := address.FromString(addrStr)
+	if err != nil {
+		return 0, err
+	}
+	if pendingNonce, ok := ap.worker[ap.allocatedWorker(addr)].PendingNonce(addr); ok {
+		return pendingNonce, nil
+	}
+	ctx := ap.context(context.Background())
+	confirmedState, err := accountutil.AccountState(ctx, ap.sf, addr)
+	if err != nil {
+		return 0, err
+	}
+	if protocol.MustGetFeatureCtx(ctx).UseZeroNonceForFreshAccount {
+		return confirmedState.PendingNonceConsideringFreshAccount(), nil
+	}
+	return confirmedState.PendingNonce(), nil
+}
+
+// GetUnconfirmedActs returns unconfirmed actions in pool given an account address
+func (ap *actPool) GetUnconfirmedActs(addrStr string) []*action.SealedEnvelope {
+	addr, err := address.FromString(addrStr)
+	if err != nil {
+		return []*action.SealedEnvelope{}
+	}
+
+	var ret []*action.SealedEnvelope
+	if actions, ok := ap.worker[ap.allocatedWorker(addr)].AllActions(addr); ok {
+		ret = append(ret, actions...)
+	}
+	ret = append(ret, ap.accountDesActs.actionsByDestination(addrStr)...)
+	return ret
+}
+
+// GetActionByHash returns the pending action in pool given action's hash
+func (ap *actPool) GetActionByHash(hash hash.Hash256) (*action.SealedEnvelope, error) {
+	act, ok := ap.allActions.Get(hash)
+	if ok {
+		return act.(*action.SealedEnvelope), nil
+	}
+	if ap.store != nil {
+		act, err := ap.store.Get(hash)
+		switch errors.Cause(err) {
+		case nil:
+			if !ap.cfg.RejectBlobTx || !act.HasBlob() {
+				return act, nil
+			}
+		case errBlobNotFound:
+		default:
+			return nil, err
+		}
+	}
+	return nil, errors.Wrapf(action.ErrNotFound, "action hash %x does not exist in pool", hash)
+}
+
+// GetSize returns the act pool size
+func (ap *actPool) GetSize() uint64 {
+	return uint64(ap.allActions.Count())
+}
+
+// GetCapacity returns the act pool capacity
+func (ap *actPool) GetCapacity() uint64 {
+	return ap.cfg.MaxNumActsPerPool
+}
+
+// GetGasSize returns the act pool gas size
+func (ap *actPool) GetGasSize() uint64 {
+	return atomic.LoadUint64(&ap.gasInPool)
+}
+
+// GetGasCapacity returns the act pool gas capacity
+func (ap *actPool) GetGasCapacity() uint64 {
+	return ap.cfg.MaxGasLimitPerPool
+}
+
+// validateBundleAction checks an action of a bundle submitted to the bundle
+// pool: the admission validators registered for bundles, then Validate.
+func (ap *actPool) validateBundleAction(ctx context.Context, selp *action.SealedEnvelope) error {
+	for _, ev := range ap.bundleValidators {
+		if err := ev.Validate(ctx, selp); err != nil {
+			return err
+		}
+	}
+	return ap.Validate(ctx, selp)
+}
+
+func (ap *actPool) Validate(ctx context.Context, selp *action.SealedEnvelope) error {
+	return ap.validate(ctx, selp)
+}
+
+func (ap *actPool) DeleteAction(caller address.Address) {
+	if caller == nil {
+		return
+	}
+	worker := ap.worker[ap.allocatedWorker(caller)]
+	if pendingActs := worker.ResetAccount(caller); len(pendingActs) != 0 {
+		ap.removeInvalidActs(pendingActs)
+	}
+}
+
+func (ap *actPool) validate(ctx context.Context, selp *action.SealedEnvelope) error {
+	span := tracer.SpanFromContext(ctx)
+	span.AddEvent("actPool.validate")
+	defer span.End()
+
+	caller := selp.SenderAddress()
+	if caller == nil {
+		return errors.New("failed to get address")
+	}
+	if ap.isBlackListed(caller.String(), ap.getBlockHeight(ctx)) {
+		_actpoolMtc.WithLabelValues("blacklisted").Inc()
+		return errors.Wrap(action.ErrAddress, "action source address is blacklisted")
+	}
+	disableBlobAndKZG := ap.g.IsToBeEnabled(ap.getBlockHeight(ctx))
+	if fCtx, ok := protocol.GetFeatureCtx(ctx); ok {
+		disableBlobAndKZG = fCtx.DisableBlobAndKZG
+	}
+	if disableBlobAndKZG && selp.HasBlob() {
+		return errors.Wrap(action.ErrInvalidAct, "blob transaction is disabled")
+	}
+	// if already validated
+	selpHash, err := selp.Hash()
+	if err != nil {
+		return err
+	}
+	if cached, ok := ap.allActions.Get(selpHash); ok {
+		// A cache hit is keyed by action hash, and a folded TX_CONTAINER and
+		// its unfolded native action share that hash. Only skip validation when
+		// the cached envelope is the same encoding: a native action must not be
+		// waved through on the strength of a cached container, or SanityCheck
+		// would be skipped on the block-validation path and the block would be
+		// accepted here but rejected by a node without the container cached.
+		// Blob sidecars are outside the transaction hash and require validation
+		// for each envelope, including cache hits.
+		if prev, ok := cached.(*action.SealedEnvelope); ok &&
+			address.Equal(prev.SenderAddress(), caller) &&
+			prev.Encoding() == selp.Encoding() && len(selp.BlobHashes()) == 0 {
+			return nil
+		}
+	}
+	for _, ev := range ap.actionEnvelopeValidators {
+		span.AddEvent("ev.Validate")
+		if err := ev.Validate(ctx, selp); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (ap *actPool) removeInvalidActs(acts []*action.SealedEnvelope) {
+	for _, act := range acts {
+		ap.removeInvalidAct(act)
+	}
+}
+
+// removeInvalidAct removes act from the pool indexes and returns the gas that
+// was counted for it when it was added; tracked is false if the pool held no
+// gas record for its hash.
+//
+// Callers take act out of its queue first, and some (eviction, DeleteAction)
+// release the worker lock before calling this. The hash is untracked last:
+// until then putAction refuses the same hash, so a resubmitted copy cannot
+// enter the queue and then lose its index entry, destination entry, store
+// entry or subscriber state to this stale removal.
+func (ap *actPool) removeInvalidAct(act *action.SealedEnvelope) (gas uint64, tracked bool) {
+	hash, err := act.Hash()
+	if err != nil {
+		log.L().Debug("Skipping action due to hash error", zap.Error(err))
+		return 0, false
+	}
+	log.L().Debug("Removed invalidated action.", log.Hex("hash", hash[:]))
+	ap.accountDesActs.delete(act)
+	if ap.store != nil {
+		if err = ap.store.Delete(hash); err != nil {
+			log.L().Warn("Failed to delete action from store", zap.Error(err), log.Hex("hash", hash[:]))
+		}
+	}
+	ap.onRemoved(act)
+	return ap.untrackAction(hash)
+}
+
+// trackAction records act in allActions and counts gas for it. Re-tracking a
+// hash replaces its previous record, so gasInPool always equals the sum of
+// gasByHash.
+func (ap *actPool) trackAction(h hash.Hash256, act *action.SealedEnvelope, gas uint64) {
+	ap.gasMu.Lock()
+	defer ap.gasMu.Unlock()
+	total := ap.gasInPool - ap.gasByHash[h] + gas
+	ap.gasByHash[h] = gas
+	atomic.StoreUint64(&ap.gasInPool, total)
+	ap.allActions.Set(h, act)
+}
+
+// untrackAction drops h from allActions and subtracts the gas recorded for it.
+func (ap *actPool) untrackAction(h hash.Hash256) (uint64, bool) {
+	ap.gasMu.Lock()
+	defer ap.gasMu.Unlock()
+	ap.allActions.Delete(h)
+	gas, ok := ap.gasByHash[h]
+	if !ok {
+		return 0, false
+	}
+	delete(ap.gasByHash, h)
+	atomic.StoreUint64(&ap.gasInPool, ap.gasInPool-gas)
+	return gas, true
+}
+
+func (ap *actPool) context(ctx context.Context) context.Context {
+	height, _ := ap.sf.Height()
+	return protocol.WithFeatureCtx(protocol.WithBlockCtx(
+		genesis.WithGenesisContext(ctx, ap.g), protocol.BlockCtx{
+			BlockHeight: height + 1,
+		}))
+}
+
+func (ap *actPool) getBlockHeight(ctx context.Context) uint64 {
+	if blkCtx, ok := protocol.GetBlockCtx(ctx); ok {
+		return blkCtx.BlockHeight
+	}
+	height, _ := ap.sf.Height()
+	return height + 1
+}
+
+func (ap *actPool) enqueue(ctx context.Context, act *action.SealedEnvelope) error {
+	var errChan = make(chan error, 1) // unused errChan will be garbage-collected
+	ap.jobQueue[ap.allocatedWorker(act.SenderAddress())] <- workerJob{
+		ctx,
+		act,
+		errChan,
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			log.T(ctx).Error("enqueue actpool fails", zap.Error(ctx.Err()))
+			return ctx.Err()
+		case ret := <-errChan:
+			return ret
+		}
+	}
+}
+
+func (ap *actPool) allocatedWorker(senderAddr address.Address) int {
+	senderBytes := senderAddr.Bytes()
+	var lastByte uint8 = senderBytes[len(senderBytes)-1]
+	return int(lastByte) % _numWorker
+}
+
+// popLowestPriorityAcrossWorkers pops the globally-lowest-priority head action
+// across every worker shard. Evicting only from the sender's shard lets an
+// attacker who fills one shard force honest users in the other ~94% of shards
+// to evict each other; choosing the eviction victim from the union of all
+// shards restores the single-pool fairness implied by MaxNumActsPerPool.
+//
+// We acquire every worker's mu in increasing index order. No other code path
+// holds more than one worker mu at a time, so this cannot deadlock with a
+// concurrent Handle / Reset / PendingActions.
+func (ap *actPool) popLowestPriorityAcrossWorkers() *action.SealedEnvelope {
+	for i := range ap.worker {
+		ap.worker[i].mu.Lock()
+	}
+	defer func() {
+		for i := range ap.worker {
+			ap.worker[i].mu.Unlock()
+		}
+	}()
+	var (
+		bestIdx  = -1
+		bestRank evictionRank
+	)
+	for i, w := range ap.worker {
+		if len(w.accountActs.accounts) == 0 {
+			continue
+		}
+		rank := newEvictionRank(w.accountActs.priorityQueue[0].actQueue)
+		if bestIdx < 0 || rank.less(bestRank) {
+			bestIdx, bestRank = i, rank
+		}
+	}
+	if bestIdx < 0 {
+		return nil
+	}
+	return ap.worker[bestIdx].accountActs.PopPeek()
+}
+
+func (ap *actPool) AddSubscriber(sub Subscriber) {
+	ap.subs = append(ap.subs, sub)
+}
+
+func (ap *actPool) onAdded(ctx context.Context, act *action.SealedEnvelope) {
+	for _, sub := range ap.subs {
+		sub.OnAdded(ctx, act)
+	}
+}
+
+func (ap *actPool) onRemoved(act *action.SealedEnvelope) {
+	for _, sub := range ap.subs {
+		sub.OnRemoved(act)
+	}
+}
+
+type destinationMap struct {
+	mu   sync.Mutex
+	acts map[string]map[hash.Hash256]*action.SealedEnvelope
+}
+
+func (des *destinationMap) addAction(act *action.SealedEnvelope) error {
+	des.mu.Lock()
+	defer des.mu.Unlock()
+	destn, ok := act.Destination()
+	if !ok {
+		return errors.New("the recipient is empty")
+	}
+	actHash, err := act.Hash()
+	if err != nil {
+		return err
+	}
+	if _, exist := des.acts[destn]; !exist {
+		des.acts[destn] = make(map[hash.Hash256]*action.SealedEnvelope)
+	}
+	des.acts[destn][actHash] = act
+	return nil
+}
+
+func (des *destinationMap) actionsByDestination(addr string) []*action.SealedEnvelope {
+	des.mu.Lock()
+	defer des.mu.Unlock()
+	desMap, ok := des.acts[addr]
+	if !ok {
+		return []*action.SealedEnvelope{}
+	}
+	sortActions := make(SortedActions, 0)
+	for _, v := range desMap {
+		sortActions = append(sortActions, v)
+	}
+	sort.Stable(sortActions)
+	return sortActions
+}
+
+func (des *destinationMap) delete(act *action.SealedEnvelope) {
+	des.mu.Lock()
+	defer des.mu.Unlock()
+	desAddress, ok := act.Destination()
+	if !ok {
+		return
+	}
+	hash, err := act.Hash()
+	if err != nil {
+		log.L().Debug("Skipping action due to hash error", zap.Error(err))
+		return
+	}
+	dst, exist := des.acts[desAddress]
+	if !exist {
+		return
+	}
+	delete(dst, hash)
+	if len(dst) == 0 {
+		delete(des.acts, desAddress)
+	}
+}

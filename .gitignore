@@ -1,0 +1,44 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+.idea
+*.iml
+*.db
+
+.cache
+.vscode
+
+*.DS_Store
+.AppleDouble
+.LSOverride
+
+# profiling output
+pprof*
+
+# Binaries for programs and plugins
+*.a
+*.exe
+*.dll
+*.dylib
+*.pyc
+
+# Test binary, build with `go test -c`
+data/*
+*.test
+*.gz
+
+#git patch
+*.patch
+
+# Output of the go coverage tool, specifically when used with LiteIDE
+*.out
+
+# wallet date file
+*.dat
+
+# binary
+bin/*
+*/release
+coverage.txt
+*.log
+.editorconfig
+
+.aicontext

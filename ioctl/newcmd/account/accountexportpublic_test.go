@@ -1,0 +1,60 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+// Copyright (c) 2019 IoTeX Foundation
+// This source code is provided 'as is' and no warranties are given as to title or non-infringement, merchantability
+// or fitness for purpose and, to the extent permitted by law, all liability for your use of the code is disclaimed.
+// This source code is governed by Apache License 2.0 that can be found in the LICENSE file.
+
+package account
+
+import (
+	"testing"
+
+	"github.com/ethereum/go-ethereum/accounts/keystore"
+	"github.com/iotexproject/iotex-address/address"
+	"github.com/pkg/errors"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+
+	"github.com/iotexproject/iotex-core/v2/ioctl/config"
+	"github.com/iotexproject/iotex-core/v2/ioctl/util"
+	"github.com/iotexproject/iotex-core/v2/test/mock/mock_ioctlclient"
+)
+
+func TestNewAccountExportPublic(t *testing.T) {
+	require := require.New(t)
+	ctrl := gomock.NewController(t)
+	client := mock_ioctlclient.NewMockClient(ctrl)
+	client.EXPECT().SelectTranslation(gomock.Any()).Return("mockTranslationString", config.English).AnyTimes()
+
+	testAccountFolder := t.TempDir()
+	ks := keystore.NewKeyStore(testAccountFolder, veryLightScryptN, veryLightScryptP)
+	client.EXPECT().NewKeyStore().Return(ks).AnyTimes()
+
+	t.Run("true AliasIsHdwalletKey", func(t *testing.T) {
+		client.EXPECT().ReadSecret().Return("", nil).Times(1)
+		cmd := NewAccountExportPublic(client)
+		_, err := util.ExecuteCmd(cmd, "hdw::1234")
+		require.Contains(err.Error(), "failed to get private key from keystore")
+	})
+
+	t.Run("false AliasIsHdwalletKey", func(t *testing.T) {
+		client.EXPECT().IsCryptoSm2().Return(false).Times(2)
+		acc, err := ks.NewAccount("")
+		require.NoError(err)
+		accAddr, err := address.FromBytes(acc.Address.Bytes())
+		require.NoError(err)
+		client.EXPECT().ReadSecret().Return("", nil).Times(1)
+		client.EXPECT().Address(gomock.Any()).Return(accAddr.String(), nil).Times(2)
+		cmd := NewAccountExportPublic(client)
+		result, err := util.ExecuteCmd(cmd, "1234")
+		require.NoError(err)
+		require.Contains(result, accAddr.String())
+	})
+
+	t.Run("invalid address", func(t *testing.T) {
+		client.EXPECT().Address(gomock.Any()).Return("", errors.New("mock error")).Times(1)
+		cmd := NewAccountExportPublic(client)
+		_, err := util.ExecuteCmd(cmd, "1234")
+		require.Contains(err.Error(), "failed to get address")
+	})
+}

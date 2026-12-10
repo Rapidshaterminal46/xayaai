@@ -1,0 +1,36 @@
+// Copyright (c) 2022 IoTeX Foundation
+// This source code is provided 'as is' and no warranties are given as to title or non-infringement, merchantability
+// or fitness for purpose and, to the extent permitted by law, all liability for your use of the code is disclaimed.
+// This source code is governed by Apache License 2.0 that can be found in the LICENSE file.
+
+package contract
+
+import (
+	"github.com/spf13/cobra"
+
+	"github.com/iotexproject/iotex-core/v2/ioctl/cmd/action"
+	"github.com/iotexproject/iotex-core/v2/ioctl/config"
+)
+
+// Multi-language support
+var (
+	_deployCmdShorts = map[config.Language]string{
+		config.English: "Deploy smart contract of IoTeX blockchain",
+		config.Chinese: "在IoTeX区块链部署智能合约",
+	}
+)
+
+// _contractDeployCmd represents the contract deploy command
+var _contractDeployCmd = &cobra.Command{
+	Use:   "deploy",
+	Short: config.TranslateInLang(_deployCmdShorts, config.UILanguage),
+}
+
+func init() {
+	_contractDeployCmd.AddCommand(_contractDeployBytecodeCmd)
+	_contractDeployCmd.AddCommand(_contractDeployBinCmd)
+	_contractDeployCmd.AddCommand(_contractDeploySolCmd)
+	action.RegisterWriteCommand(_contractDeployBytecodeCmd)
+	action.RegisterWriteCommand(_contractDeployBinCmd)
+	action.RegisterWriteCommand(_contractDeploySolCmd)
+}
